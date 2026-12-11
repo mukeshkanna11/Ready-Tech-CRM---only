@@ -9,6 +9,8 @@ const {
 
 const ApiError =
   require('../utils/ApiError');
+const Workspace = require('../models/Workspace');
+const tenantContext = require('../tenancy/context');
 
 const {
   createOrUpdateLeadFromEmail,
@@ -55,6 +57,16 @@ const receiveEmail =
         );
       }
 
+      const workspaceId = process.env.EMAIL_WEBHOOK_WORKSPACE_ID;
+      if (!workspaceId) {
+        throw new ApiError(503, 'Email webhook workspace is not configured', 'EMAIL_WEBHOOK_WORKSPACE_NOT_CONFIGURED');
+      }
+      const workspace = await Workspace.findOne({ _id: workspaceId, status: 'ACTIVE' }).select('_id').lean();
+      if (!workspace) {
+        throw new ApiError(503, 'Email webhook workspace is invalid or inactive', 'EMAIL_WEBHOOK_WORKSPACE_INVALID');
+      }
+      tenantContext.setSystemWorkspace(workspace._id);
+
       const result =
         await createOrUpdateLeadFromEmail({
           from,
@@ -68,7 +80,7 @@ const receiveEmail =
       sendSuccess(
         res,
         {
-          lead: result.lead,
+          lead: { _id: result.lead._id },
           created: result.created,
           source: 'EMAIL',
         },

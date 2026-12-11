@@ -27,6 +27,7 @@ const createOrUpdateLeadFromEnquiry = async ({
   phone,
   companyName,
   message,
+  assignedTo,
 }) => {
   const normalizedEmail = normalizeEmail(email);
 
@@ -132,6 +133,7 @@ const createOrUpdateLeadFromEnquiry = async ({
         companyName: cleanCompany,
         source: 'EMAIL',
         status: 'NEW',
+        assignedTo,
         notes,
         lastContactAt: new Date(),
       });

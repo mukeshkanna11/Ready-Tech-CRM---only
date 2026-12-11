@@ -9,6 +9,7 @@ const mongoose = require('mongoose');
 
 const contactSchema = new mongoose.Schema(
   {
+    workspace: { type: mongoose.Schema.Types.ObjectId, ref: 'Workspace', default: null, index: true, immutable: true },
     // ======================================================
     // PERSONAL INFORMATION
     // ======================================================
@@ -490,4 +491,4 @@ const Contact =
     contactSchema
   );
 
-module.exports = Contact;   
+module.exports = Contact;

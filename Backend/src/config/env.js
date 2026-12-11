@@ -1,8 +1,17 @@
 'use strict';
 
 const dotenv = require('dotenv');
+const crypto = require('node:crypto');
+const {
+  getTestDatabaseConfig,
+} = require('./testDatabase');
 
-dotenv.config();
+// Test bootstraps set NODE_ENV before loading application modules. In test
+// mode, never let dotenv import Backend/.env into the process.
+const requestedNodeEnv = String(process.env.NODE_ENV || '').trim().toLowerCase();
+if (requestedNodeEnv !== 'test') {
+  dotenv.config();
+}
 
 
 // ======================================================
@@ -66,11 +75,15 @@ const getBoolean = (
 // REQUIRED ENVIRONMENT VARIABLES
 // ======================================================
 
-const required = [
-  'MONGODB_URI',
-  'JWT_ACCESS_SECRET',
-  'JWT_REFRESH_SECRET',
-];
+const nodeEnv = getString('NODE_ENV', 'development').toLowerCase();
+
+const required = nodeEnv === 'test'
+  ? []
+  : [
+      'MONGODB_URI',
+      'JWT_ACCESS_SECRET',
+      'JWT_REFRESH_SECRET',
+    ];
 
 for (const key of required) {
   if (
@@ -88,11 +101,15 @@ for (const key of required) {
 // ENVIRONMENT
 // ======================================================
 
-const nodeEnv =
-  getString(
-    'NODE_ENV',
-    'development'
-  ).toLowerCase();
+const testDatabase = nodeEnv === 'test' && process.env.MONGODB_TEST_URI
+  ? getTestDatabaseConfig(process.env)
+  : null;
+const testJwtAccessSecret = nodeEnv === 'test'
+  ? crypto.randomBytes(32).toString('hex')
+  : null;
+const testJwtRefreshSecret = nodeEnv === 'test'
+  ? crypto.randomBytes(32).toString('hex')
+  : null;
 
 
 // ======================================================
@@ -152,9 +169,9 @@ const env = {
   // ----------------------------------------------
 
   mongoUri:
-    getString(
-      'MONGODB_URI'
-    ),
+    nodeEnv === 'test'
+      ? testDatabase?.uri || ''
+      : getString('MONGODB_URI'),
 
   mongoServerSelectionTimeout:
     getNumber(
@@ -198,14 +215,14 @@ const env = {
   // ----------------------------------------------
 
   jwtAccessSecret:
-    getString(
-      'JWT_ACCESS_SECRET'
-    ),
+    nodeEnv === 'test'
+      ? testJwtAccessSecret
+      : getString('JWT_ACCESS_SECRET'),
 
   jwtRefreshSecret:
-    getString(
-      'JWT_REFRESH_SECRET'
-    ),
+    nodeEnv === 'test'
+      ? testJwtRefreshSecret
+      : getString('JWT_REFRESH_SECRET'),
 
   jwtAccessExpires:
     getString(

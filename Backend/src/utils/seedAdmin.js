@@ -23,6 +23,7 @@ const {
 
 const Role = require('../models/Role');
 const User = require('../models/User');
+const Workspace = require('../models/Workspace');
 
 
 // ======================================================
@@ -465,8 +466,11 @@ const seedAdminUser = async (
     });
 
   if (!admin) {
-    admin =
-      await User.create({
+    const workspace = await Workspace.create({
+      name: `${name}'s Workspace`.slice(0, 150),
+    });
+    try {
+      admin = await User.create({
         name,
 
         email,
@@ -481,8 +485,17 @@ const seedAdminUser = async (
         role:
           superAdminRole._id,
 
+        workspace:
+          workspace._id,
+
         isActive: true,
       });
+      await Workspace.updateOne({ _id: workspace._id }, { $set: { owner: admin._id } });
+    } catch (error) {
+      if (admin?._id) await User.deleteOne({ _id: admin._id }).catch(() => {});
+      await Workspace.deleteOne({ _id: workspace._id }).catch(() => {});
+      throw error;
+    }
 
     console.log(
       `Admin created: ${email}`

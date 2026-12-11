@@ -4,6 +4,7 @@ const mongoose = require('mongoose');
 
 const automationExecutionSchema = new mongoose.Schema(
   {
+    workspace: { type: mongoose.Schema.Types.ObjectId, ref: 'Workspace', default: null, index: true, immutable: true },
     automation: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'Automation',

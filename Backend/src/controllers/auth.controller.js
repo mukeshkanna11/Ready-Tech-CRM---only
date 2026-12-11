@@ -157,6 +157,80 @@ exports.login = asyncHandler(
 
 
 // ======================================================
+// MOBILE LOGIN
+// ======================================================
+
+exports.mobileLogin = asyncHandler(async (req, res) => {
+  const result = await auth.login(
+    req.body || {},
+    {
+      deviceType: 'mobile',
+      deviceName: req.body?.deviceName || '',
+    }
+  );
+
+  return sendSuccess(
+    res,
+    {
+      user: result.user,
+      accessToken: result.accessToken,
+      refreshToken: result.refreshToken,
+      session: result.session,
+    },
+    'Mobile login successful'
+  );
+});
+
+
+// ======================================================
+// MOBILE REFRESH
+// ======================================================
+
+exports.mobileRefresh = asyncHandler(async (req, res) => {
+  const refreshToken = req.body?.refreshToken;
+
+  if (typeof refreshToken !== 'string' || !refreshToken.trim()) {
+    return res.status(400).json({
+      success: false,
+      message: 'Refresh token is required',
+      code: 'REFRESH_TOKEN_REQUIRED',
+    });
+  }
+
+  const result = await auth.refresh(refreshToken);
+
+  return sendSuccess(
+    res,
+    {
+      accessToken: result.accessToken,
+      refreshToken: result.refreshToken,
+      session: result.session,
+    },
+    'Mobile token refreshed successfully'
+  );
+});
+
+
+// ======================================================
+// MOBILE LOGOUT
+// ======================================================
+
+exports.mobileLogout = asyncHandler(async (req, res) => {
+  if (!req.user?._id || !req.auth?.sessionId) {
+    return res.status(401).json({
+      success: false,
+      message: 'A valid mobile session is required',
+      code: 'SESSION_REQUIRED',
+    });
+  }
+
+  await auth.logout(req.user._id, req.auth.sessionId);
+
+  return sendSuccess(res, null, 'Mobile session logged out successfully');
+});
+
+
+// ======================================================
 // CURRENT USER
 // ======================================================
 //
@@ -253,7 +327,8 @@ exports.logout = asyncHandler(
   async (req, res) => {
     if (req.user?._id) {
       await auth.logout(
-        req.user._id
+        req.user._id,
+        req.auth?.sessionId || null
       );
     }
 

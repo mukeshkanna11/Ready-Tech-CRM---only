@@ -70,6 +70,7 @@ const actionSchema = new mongoose.Schema(
 
 const automationSchema = new mongoose.Schema(
   {
+    workspace: { type: mongoose.Schema.Types.ObjectId, ref: 'Workspace', default: null, index: true, immutable: true },
     name: {
       type: String,
       required: true,

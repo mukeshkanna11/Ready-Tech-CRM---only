@@ -5,6 +5,8 @@ const mongoose = require('mongoose');
 const PDFDocument = require('pdfkit');
 
 const Invoice = require('../models/Invoice');
+const Payment = require('../models/Payment');
+const { generatePaymentNumber } = require('./payment.controller');
 
 const createCrudController = require('../utils/controllerFactory');
 const asyncHandler = require('../utils/asyncHandler');
@@ -53,6 +55,17 @@ const INVOICE_STATUSES = [
 // ======================================================
 // BASE CRUD
 // ======================================================
+
+// C2b: amountPaid comes only from recorded payments, and PAID/PARTIALLY_PAID
+// are derived from it. Client amountPaid is ignored (the edit form re-sends
+// it); re-sending the unchanged status stays allowed for compatibility.
+const DERIVED_STATUSES = ['PAID', 'PARTIALLY_PAID'];
+const assertNotDerivedStatus = (status, currentStatus) => {
+  if (DERIVED_STATUSES.includes(status) && status !== currentStatus) {
+    throw new ApiError(400, 'Paid statuses are set automatically from recorded payments', 'INVOICE_STATUS_DERIVED');
+  }
+};
+const roundMoney = (value) => Math.round(Number(value || 0) * 100) / 100;
 
 const base = createCrudController({
   Model: Invoice,
@@ -104,6 +117,10 @@ const base = createCrudController({
 
     // Never let an update rewrite the invoice number.
     delete body.invoiceNumber;
+    delete body.amountPaid;
+    delete body.balanceDue;
+    assertNotDerivedStatus(body.status, existing?.status);
+    if (body.status === existing?.status) delete body.status;
 
     if (body.items) {
       const prepared =
@@ -191,8 +208,11 @@ const create = asyncHandler(
       __v,
       createdAt,
       updatedAt,
+      amountPaid: _ignoredAmountPaid,
+      balanceDue: _ignoredBalanceDue,
       ...body
     } = req.body;
+    assertNotDerivedStatus(body.status);
 
     const MAX_ATTEMPTS = 4;
 
@@ -375,6 +395,7 @@ const status = asyncHandler(async (req, res) => {
     );
   }
 
+  assertNotDerivedStatus(newStatus, invoice.status);
   invoice.status = newStatus;
 
   await invoice.save();
@@ -511,18 +532,85 @@ const payment = asyncHandler(async (req, res) => {
     );
   }
 
-  invoice.amountPaid = amountPaid;
+  // C2: amountPaid changes go through the payments ledger. A higher total is
+  // recorded as a payment for the difference; lowering it requires cancelling
+  // the relevant payment; an equal total changes nothing.
+  const currentPaid = roundMoney(invoice.amountPaid);
+  const targetPaid = roundMoney(amountPaid);
 
-  await syncPaymentStatus(invoice);
+  if (targetPaid < currentPaid) {
+    throw new ApiError(
+      409,
+      'To reduce the amount paid, cancel the relevant payment instead',
+      'USE_PAYMENT_CANCEL'
+    );
+  }
 
-  await invoice.populate(POPULATE_PATHS);
+  const updated = targetPaid > currentPaid
+    ? await recordInvoicePaymentDelta(req, invoice, currentPaid, targetPaid)
+    : invoice;
+
+  await updated.populate(POPULATE_PATHS);
 
   return sendSuccess(
     res,
-    invoice,
+    updated,
     'Invoice payment updated successfully'
   );
 });
+
+// Records `targetPaid - currentPaid` as a COMPLETED payment and applies it to
+// the invoice in one transaction. The invoice write only matches if amountPaid
+// is unchanged since it was read, so concurrent updates get 409 instead of
+// being lost. A duplicate payment number aborts the transaction, so the whole
+// transaction is retried with a fresh number.
+const PAYMENT_NUMBER_ATTEMPTS = 3;
+const recordInvoicePaymentDelta = async (req, invoice, currentPaid, targetPaid) => {
+  const actor = req.user?._id || req.user?.id || null;
+
+  for (let attempt = 1; ; attempt += 1) {
+    const paymentNumber = await generatePaymentNumber();
+    const session = await mongoose.startSession();
+    try {
+      let result;
+      await session.withTransaction(async () => {
+        const locked = await Invoice.findOneAndUpdate(
+          { _id: invoice._id, status: { $ne: 'CANCELLED' }, amountPaid: invoice.amountPaid },
+          { $set: { amountPaid: targetPaid } },
+          { new: true, runValidators: true, session }
+        );
+        if (!locked) {
+          throw new ApiError(409, 'Invoice was changed by another request. Please reload and try again.', 'INVOICE_CONFLICT');
+        }
+
+        await Payment.create([{
+          paymentNumber,
+          invoice: locked._id,
+          company: locked.company,
+          contact: locked.contact,
+          owner: locked.owner || actor,
+          amount: roundMoney(targetPaid - currentPaid),
+          paymentDate: new Date(),
+          paymentMethod: 'OTHER',
+          currency: locked.currency || 'INR',
+          notes: 'Recorded via invoice payment update',
+          status: 'COMPLETED',
+          createdBy: actor,
+        }], { session });
+
+        locked.$session(session);
+        result = await syncPaymentStatus(locked); // saves inside the transaction
+      });
+      return result;
+    } catch (error) {
+      const duplicateNumber = error?.code === 11000
+        && (error?.keyPattern?.paymentNumber || error?.keyValue?.paymentNumber);
+      if (!duplicateNumber || attempt >= PAYMENT_NUMBER_ATTEMPTS) throw error;
+    } finally {
+      await session.endSession();
+    }
+  }
+};
 
 // ======================================================
 // COMPANY (SELLER) DETAILS

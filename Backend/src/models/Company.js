@@ -10,6 +10,7 @@ const { Schema } = mongoose;
 
 const companySchema = new Schema(
   {
+    workspace: { type: Schema.Types.ObjectId, ref: 'Workspace', default: null, index: true, immutable: true },
     // ==================================================
     // BASIC COMPANY INFORMATION
     // ==================================================

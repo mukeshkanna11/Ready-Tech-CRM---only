@@ -4,9 +4,12 @@ const jwt = require('jsonwebtoken');
 const mongoose = require('mongoose');
 
 const User = require('../models/User');
+const AuthSession = require('../models/AuthSession');
+const Workspace = require('../models/Workspace');
 const env = require('../config/env');
 const ApiError = require('../utils/ApiError');
 const asyncHandler = require('../utils/asyncHandler');
+const tenantContext = require('../tenancy/context');
 
 // ======================================================
 // CONSTANTS
@@ -177,7 +180,46 @@ const authenticate = asyncHandler(async (req, _res, next) => {
     );
   }
 
+  if (user.workspace && !(await Workspace.exists({ _id: user.workspace, status: 'ACTIVE' }))) {
+    throw new ApiError(
+      403,
+      'User workspace is inactive or unavailable',
+      'WORKSPACE_INACTIVE',
+    );
+  }
+
   // ----------------------------------------------------
+  // Validate session-bound access tokens.
+  // Legacy access tokens without sid remain valid until expiry.
+  if (payload.sid !== undefined) {
+    if (
+      typeof payload.sid !== 'string' ||
+      !payload.sid.trim() ||
+      payload.sid.length > 128
+    ) {
+      throw new ApiError(
+        401,
+        'Invalid access token session',
+        'INVALID_ACCESS_TOKEN'
+      );
+    }
+
+    const activeSession = await AuthSession.exists({
+      sessionId: payload.sid,
+      userId: user._id,
+      revokedAt: null,
+      expiresAt: { $gt: new Date() },
+    });
+
+    if (!activeSession) {
+      throw new ApiError(
+        401,
+        'Session has been revoked or expired',
+        'SESSION_REVOKED'
+      );
+    }
+  }
+
   // 10. Role validation
   // ----------------------------------------------------
 
@@ -202,6 +244,7 @@ const authenticate = asyncHandler(async (req, _res, next) => {
   // ----------------------------------------------------
 
   req.user = user;
+  tenantContext.setAuthenticatedUser(user);
 
   // ----------------------------------------------------
   // 12. Authentication metadata
@@ -216,6 +259,7 @@ const authenticate = asyncHandler(async (req, _res, next) => {
       : [],
 
     tokenType: ACCESS_TOKEN_TYPE,
+    sessionId: payload.sid || null,
 
     tokenIssuedAt: payload.iat
       ? new Date(payload.iat * 1000)

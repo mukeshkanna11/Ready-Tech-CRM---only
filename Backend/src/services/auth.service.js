@@ -6,6 +6,8 @@ const mongoose = require('mongoose');
 
 const User = require('../models/User');
 const Role = require('../models/Role');
+const AuthSession = require('../models/AuthSession');
+const Workspace = require('../models/Workspace');
 
 const env = require('../config/env');
 const ApiError = require('../utils/ApiError');
@@ -93,7 +95,7 @@ const compareTokenHash = (
 // ACCESS TOKEN
 // ======================================================
 
-const signAccessToken = (user) => {
+const signAccessToken = (user, sessionId = null) => {
   if (!user?._id) {
     throw new ApiError(
       500,
@@ -116,6 +118,8 @@ const signAccessToken = (user) => {
 
       type:
         ACCESS_TOKEN_TYPE,
+
+      ...(sessionId ? { sid: sessionId } : {}),
     },
 
     env.jwtAccessSecret,
@@ -140,7 +144,7 @@ const signAccessToken = (user) => {
 // REFRESH TOKEN
 // ======================================================
 
-const signRefreshToken = (user) => {
+const signRefreshToken = (user, sessionId = null) => {
   if (!user?._id) {
     throw new ApiError(
       500,
@@ -160,6 +164,8 @@ const signRefreshToken = (user) => {
         crypto
           .randomBytes(24)
           .toString('hex'),
+
+      ...(sessionId ? { sid: sessionId } : {}),
     },
 
     env.jwtRefreshSecret,
@@ -270,8 +276,73 @@ const verifyRefreshToken = (
 
 
 // ======================================================
+// AUTH SESSION UTILITIES
+// ======================================================
+
+const createSessionId = () => {
+  return crypto.randomBytes(24).toString('hex');
+};
+
+const getRefreshTokenExpiry = (token) => {
+  const payload = jwt.decode(token);
+
+  if (!payload || !Number.isFinite(payload.exp)) {
+    throw new ApiError(
+      500,
+      'Unable to determine refresh token expiry',
+      'TOKEN_EXPIRY_INVALID'
+    );
+  }
+
+  return new Date(payload.exp * 1000);
+};
+
+const normalizeDeviceName = (value) => {
+  return String(value || '')
+    .trim()
+    .slice(0, 120);
+};
+
+
+// ======================================================
 // GET DEFAULT ROLE
 // ======================================================
+
+const createSessionTokens = async (
+  user,
+  deviceType = 'web',
+  deviceName = ''
+) => {
+  if (!['web', 'mobile'].includes(deviceType)) {
+    throw new ApiError(400, 'Invalid device type', 'INVALID_DEVICE_TYPE');
+  }
+
+  const sessionId = createSessionId();
+  const accessToken = signAccessToken(user, sessionId);
+  const refreshToken = signRefreshToken(user, sessionId);
+
+  const session = await AuthSession.create({
+    userId: user._id,
+    sessionId,
+    refreshTokenHash: hashToken(refreshToken),
+    deviceType,
+    deviceName: normalizeDeviceName(deviceName),
+    lastUsedAt: new Date(),
+    expiresAt: getRefreshTokenExpiry(refreshToken),
+  });
+
+  return {
+    accessToken,
+    refreshToken,
+    session: {
+      id: session.sessionId,
+      deviceType: session.deviceType,
+      deviceName: session.deviceName,
+      expiresAt: session.expiresAt,
+    },
+  };
+};
+
 
 const getDefaultRole = async () => {
   const role =
@@ -328,109 +399,52 @@ const register = async ({
   password,
   phone,
 }) => {
-  const normalizedEmail =
-    normalizeEmail(email);
+  const normalizedEmail = normalizeEmail(email);
 
-  // ----------------------------------------------
-  // Duplicate email check
-  // ----------------------------------------------
-
-  const existingUser =
-    await User.findOne({
-      email:
-        normalizedEmail,
-    })
-      .select('_id')
-      .lean();
+  const existingUser = await User.findOne({
+    email: normalizedEmail,
+  }).select('_id').lean();
 
   if (existingUser) {
-    throw new ApiError(
-      409,
-      'Email already registered',
-      'EMAIL_EXISTS'
-    );
+    throw new ApiError(409, 'Email already registered', 'EMAIL_EXISTS');
   }
 
-  // ----------------------------------------------
-  // Default role
-  // ----------------------------------------------
-
-  const role =
-    await getDefaultRole();
-
-  // ----------------------------------------------
-  // Create user
-  // ----------------------------------------------
-
-  const user =
-    await User.create({
-      name:
-        String(name).trim(),
-
-      email:
-        normalizedEmail,
-
-      password,
-
-      ...(phone
-        ? {
-            phone:
-              String(phone).trim(),
-          }
-        : {}),
-
-      role:
-        role._id,
-
-      isActive:
-        true,
-    });
-
-  // ----------------------------------------------
-  // Populate role
-  // ----------------------------------------------
-
-  await populateUserRole(
-    user
-  );
-
-  // ----------------------------------------------
-  // Generate token pair
-  // ----------------------------------------------
-
-  const accessToken =
-    signAccessToken(user);
-
-  const refreshToken =
-    signRefreshToken(user);
-
-  // ----------------------------------------------
-  // Store hashed refresh token
-  // ----------------------------------------------
-
-  user.refreshTokenHash =
-    hashToken(
-      refreshToken
-    );
-
-  user.lastLoginAt =
-    new Date();
-
-  await user.save({
-    validateBeforeSave: false,
+  const role = await getDefaultRole();
+  const displayName = String(name).trim();
+  const workspace = await Workspace.create({
+    name: `${displayName}'s Workspace`.slice(0, 150),
   });
 
-  // ----------------------------------------------
-  // Safe response
-  // ----------------------------------------------
+  let user;
+  try {
+    user = await User.create({
+      name: displayName,
+      email: normalizedEmail,
+      password,
+      ...(phone ? { phone: String(phone).trim() } : {}),
+      role: role._id,
+      workspace: workspace._id,
+      isActive: true,
+    });
+    await Workspace.updateOne({ _id: workspace._id }, { $set: { owner: user._id } });
+  } catch (error) {
+    if (user?._id) await User.deleteOne({ _id: user._id }).catch(() => {});
+    await Workspace.deleteOne({ _id: workspace._id }).catch(() => {});
+    throw error;
+  }
+
+  await populateUserRole(user);
+
+  const tokens = await createSessionTokens(user, 'web');
+
+  user.lastLoginAt = new Date();
+  await user.save({ validateBeforeSave: false });
 
   return {
-    user:
-      user.toSafeJSON(),
-
-    accessToken,
-
-    refreshToken,
+    user: user.toSafeJSON(),
+    accessToken: tokens.accessToken,
+    refreshToken: tokens.refreshToken,
+    session: tokens.session,
   };
 };
 
@@ -439,46 +453,24 @@ const register = async ({
 // LOGIN
 // ======================================================
 
-const login = async ({
-  email,
-  password,
-}) => {
-  const normalizedEmail =
-    normalizeEmail(email);
+const login = async (
+  { email, password },
+  { deviceType = 'web', deviceName = '' } = {}
+) => {
+  const normalizedEmail = normalizeEmail(email);
 
-  // ----------------------------------------------
-  // Fetch user with credentials
-  // ----------------------------------------------
-
-  const user =
-    await User.findOne({
-      email:
-        normalizedEmail,
-    })
-      .select(
-        '+password +refreshTokenHash'
-      )
-      .populate({
-        path: 'role',
-        select:
-          'name permissions',
-      });
-
-  // ----------------------------------------------
-  // Generic credential error
-  // ----------------------------------------------
+  const user = await User.findOne({
+    email: normalizedEmail,
+  })
+    .select('+password')
+    .populate({
+      path: 'role',
+      select: 'name permissions',
+    });
 
   if (!user) {
-    throw new ApiError(
-      401,
-      'Invalid email or password',
-      'INVALID_CREDENTIALS'
-    );
+    throw new ApiError(401, 'Invalid email or password', 'INVALID_CREDENTIALS');
   }
-
-  // ----------------------------------------------
-  // Account status
-  // ----------------------------------------------
 
   if (!user.isActive) {
     throw new ApiError(
@@ -488,72 +480,26 @@ const login = async ({
     );
   }
 
-  // ----------------------------------------------
-  // Role validation
-  // ----------------------------------------------
-
   if (!user.role) {
-    throw new ApiError(
-      403,
-      'User role is not configured',
-      'ROLE_NOT_CONFIGURED'
-    );
+    throw new ApiError(403, 'User role is not configured', 'ROLE_NOT_CONFIGURED');
   }
 
-  // ----------------------------------------------
-  // Password verification
-  // ----------------------------------------------
-
-  const validPassword =
-    await user.comparePassword(
-      password
-    );
+  const validPassword = await user.comparePassword(password);
 
   if (!validPassword) {
-    throw new ApiError(
-      401,
-      'Invalid email or password',
-      'INVALID_CREDENTIALS'
-    );
+    throw new ApiError(401, 'Invalid email or password', 'INVALID_CREDENTIALS');
   }
 
-  // ----------------------------------------------
-  // Generate token pair
-  // ----------------------------------------------
+  const tokens = await createSessionTokens(user, deviceType, deviceName);
 
-  const accessToken =
-    signAccessToken(user);
-
-  const refreshToken =
-    signRefreshToken(user);
-
-  // ----------------------------------------------
-  // Rotate refresh token
-  // ----------------------------------------------
-
-  user.refreshTokenHash =
-    hashToken(
-      refreshToken
-    );
-
-  user.lastLoginAt =
-    new Date();
-
-  await user.save({
-    validateBeforeSave: false,
-  });
-
-  // ----------------------------------------------
-  // Response
-  // ----------------------------------------------
+  user.lastLoginAt = new Date();
+  await user.save({ validateBeforeSave: false });
 
   return {
-    user:
-      user.toSafeJSON(),
-
-    accessToken,
-
-    refreshToken,
+    user: user.toSafeJSON(),
+    accessToken: tokens.accessToken,
+    refreshToken: tokens.refreshToken,
+    session: tokens.session,
   };
 };
 
@@ -572,125 +518,122 @@ const login = async ({
 //
 // ======================================================
 
-const refresh = async (
-  token
-) => {
-  // ----------------------------------------------
-  // Verify JWT
-  // ----------------------------------------------
+const refresh = async (token) => {
+  const payload = verifyRefreshToken(token);
 
-  const payload =
-    verifyRefreshToken(
-      token
-    );
-
-  // ----------------------------------------------
-  // Find user
-  // ----------------------------------------------
-
-  const user =
-    await User.findById(
-      payload.sub
-    )
-      .select(
-        '+refreshTokenHash'
-      )
-      .populate({
-        path: 'role',
-        select:
-          'name permissions',
-      });
-
-  // ----------------------------------------------
-  // User validation
-  // ----------------------------------------------
+  const user = await User.findById(payload.sub)
+    .select('+refreshTokenHash')
+    .populate({
+      path: 'role',
+      select: 'name permissions',
+    });
 
   if (!user) {
-    throw new ApiError(
-      401,
-      'Refresh token is no longer valid',
-      'REFRESH_REVOKED'
-    );
+    throw new ApiError(401, 'Refresh token is no longer valid', 'REFRESH_REVOKED');
   }
 
   if (!user.isActive) {
-    throw new ApiError(
-      403,
-      'User account is inactive',
-      'ACCOUNT_INACTIVE'
-    );
+    throw new ApiError(403, 'User account is inactive', 'ACCOUNT_INACTIVE');
   }
 
   if (!user.role) {
-    throw new ApiError(
-      403,
-      'User role is not configured',
-      'ROLE_NOT_CONFIGURED'
-    );
+    throw new ApiError(403, 'User role is not configured', 'ROLE_NOT_CONFIGURED');
   }
 
-  // ----------------------------------------------
-  // Stored hash validation
-  // ----------------------------------------------
+  const incomingHash = hashToken(token);
+  const now = new Date();
 
+  if (payload.sid) {
+    const session = await AuthSession.findOne({
+      sessionId: payload.sid,
+      userId: user._id,
+      revokedAt: null,
+      expiresAt: { $gt: now },
+    }).select('+refreshTokenHash');
+
+    if (!session || !compareTokenHash(incomingHash, session.refreshTokenHash)) {
+      throw new ApiError(401, 'Refresh token is no longer valid', 'REFRESH_REVOKED');
+    }
+
+    const accessToken = signAccessToken(user, session.sessionId);
+    const refreshToken = signRefreshToken(user, session.sessionId);
+
+    const rotation = await AuthSession.updateOne(
+      {
+        _id: session._id,
+        sessionId: session.sessionId,
+        userId: user._id,
+        refreshTokenHash: incomingHash,
+        revokedAt: null,
+        expiresAt: { $gt: now },
+      },
+      {
+        $set: {
+          refreshTokenHash: hashToken(refreshToken),
+          lastUsedAt: now,
+          expiresAt: getRefreshTokenExpiry(refreshToken),
+        },
+      }
+    );
+
+    if ((rotation.modifiedCount ?? rotation.nModified ?? 0) !== 1) {
+      throw new ApiError(
+        401,
+        'Refresh token has already been used or revoked',
+        'REFRESH_REVOKED'
+      );
+    }
+
+    return {
+      accessToken,
+      refreshToken,
+      session: {
+        id: session.sessionId,
+        deviceType: session.deviceType,
+        deviceName: session.deviceName,
+        expiresAt: getRefreshTokenExpiry(refreshToken),
+      },
+    };
+  }
+
+  // Migrate a valid legacy refresh token into a web session.
   if (
-    !user.refreshTokenHash
+    !user.refreshTokenHash ||
+    !compareTokenHash(incomingHash, user.refreshTokenHash)
   ) {
+    throw new ApiError(401, 'Refresh token is no longer valid', 'REFRESH_REVOKED');
+  }
+
+  const previousHash = user.refreshTokenHash;
+  const tokens = await createSessionTokens(user, 'web');
+
+  const migration = await User.updateOne(
+    {
+      _id: user._id,
+      refreshTokenHash: previousHash,
+    },
+    {
+      $unset: { refreshTokenHash: 1 },
+    }
+  );
+
+  if ((migration.modifiedCount ?? migration.nModified ?? 0) !== 1) {
+    await AuthSession.updateOne(
+      { sessionId: tokens.session.id, revokedAt: null },
+      { $set: { revokedAt: new Date() } }
+    );
+
     throw new ApiError(
       401,
-      'Refresh token is no longer valid',
+      'Refresh token has already been used or revoked',
       'REFRESH_REVOKED'
     );
   }
-
-  const incomingHash =
-    hashToken(token);
-
-  const validToken =
-    compareTokenHash(
-      incomingHash,
-      user.refreshTokenHash
-    );
-
-  if (!validToken) {
-    throw new ApiError(
-      401,
-      'Refresh token is no longer valid',
-      'REFRESH_REVOKED'
-    );
-  }
-
-  // ----------------------------------------------
-  // Generate new token pair
-  // ----------------------------------------------
-
-  const accessToken =
-    signAccessToken(user);
-
-  const refreshToken =
-    signRefreshToken(user);
-
-  // ----------------------------------------------
-  // Replace old refresh hash
-  // ----------------------------------------------
-
-  user.refreshTokenHash =
-    hashToken(
-      refreshToken
-    );
-
-  await user.save({
-    validateBeforeSave: false,
-  });
-
-  // ----------------------------------------------
-  // Response
-  // ----------------------------------------------
 
   return {
-    accessToken,
-
-    refreshToken,
+    accessToken: tokens.accessToken,
+    refreshToken: tokens.refreshToken,
+    session: tokens.session,
   };
 };
 
@@ -704,30 +647,32 @@ const refresh = async (
 // ======================================================
 
 const logout = async (
-  userId
+  userId,
+  sessionId = null
 ) => {
-  if (
-    !isValidObjectId(userId)
-  ) {
-    throw new ApiError(
-      400,
-      'Invalid user ID',
-      'INVALID_USER_ID'
-    );
+  if (!isValidObjectId(userId)) {
+    throw new ApiError(400, 'Invalid user ID', 'INVALID_USER_ID');
   }
 
-  await User.findByIdAndUpdate(
-    userId,
-    {
-      $unset: {
-        refreshTokenHash: 1,
+  if (sessionId) {
+    await AuthSession.updateOne(
+      {
+        userId,
+        sessionId,
+        revokedAt: null,
       },
-    }
-  );
+      {
+        $set: { revokedAt: new Date() },
+      }
+    );
+  } else {
+    // Compatibility for legacy access tokens without a session ID.
+    await User.findByIdAndUpdate(userId, {
+      $unset: { refreshTokenHash: 1 },
+    });
+  }
 
-  return {
-    success: true,
-  };
+  return { success: true };
 };
 
 
@@ -740,31 +685,24 @@ const logout = async (
 //
 // ======================================================
 
-const logoutAll = async (
-  userId
-) => {
-  if (
-    !isValidObjectId(userId)
-  ) {
-    throw new ApiError(
-      400,
-      'Invalid user ID',
-      'INVALID_USER_ID'
-    );
+const logoutAll = async (userId) => {
+  if (!isValidObjectId(userId)) {
+    throw new ApiError(400, 'Invalid user ID', 'INVALID_USER_ID');
   }
 
-  await User.findByIdAndUpdate(
-    userId,
-    {
-      $unset: {
-        refreshTokenHash: 1,
-      },
-    }
-  );
+  const revokedAt = new Date();
 
-  return {
-    success: true,
-  };
+  await Promise.all([
+    AuthSession.updateMany(
+      { userId, revokedAt: null },
+      { $set: { revokedAt } }
+    ),
+    User.findByIdAndUpdate(userId, {
+      $unset: { refreshTokenHash: 1 },
+    }),
+  ]);
+
+  return { success: true };
 };
 
 
@@ -782,27 +720,22 @@ const logoutAll = async (
 //
 // ======================================================
 
-const revokeUserTokens = async (
-  userId
-) => {
-  if (
-    !isValidObjectId(userId)
-  ) {
-    throw new ApiError(
-      400,
-      'Invalid user ID',
-      'INVALID_USER_ID'
-    );
+const revokeUserTokens = async (userId) => {
+  if (!isValidObjectId(userId)) {
+    throw new ApiError(400, 'Invalid user ID', 'INVALID_USER_ID');
   }
 
-  await User.findByIdAndUpdate(
-    userId,
-    {
-      $unset: {
-        refreshTokenHash: 1,
-      },
-    }
-  );
+  const revokedAt = new Date();
+
+  await Promise.all([
+    AuthSession.updateMany(
+      { userId, revokedAt: null },
+      { $set: { revokedAt } }
+    ),
+    User.findByIdAndUpdate(userId, {
+      $unset: { refreshTokenHash: 1 },
+    }),
+  ]);
 
   return true;
 };
@@ -952,10 +885,10 @@ const changePassword = async (
   // Revoke existing sessions
   // ----------------------------------------------
 
-  user.refreshTokenHash =
-    undefined;
-
   await user.save();
+
+  // Revoke every device session after password change.
+  await revokeUserTokens(userId);
 
   return {
     success: true,

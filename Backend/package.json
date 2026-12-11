@@ -7,7 +7,8 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "nodemon server.js",
-    "test": "jest --runInBand",
+    "test": "node --import ./src/test/unitBootstrap.js --test src/tenancy/tenantPlugin.test.js src/tenancy/tenantModelCoverage.test.js src/config/testDatabase.test.js src/controllers/user.controller.test.js src/controllers/invoice.controller.test.js src/controllers/payment.controller.test.js",
+    "test:integration": "node --import ./src/test/integrationBootstrap.js --test ./src/integration/readiness.test.js",
     "seed:admin": "node scripts/seedAdmin.js",
     "lint": "eslint .",
     "format": "prettier --write ."

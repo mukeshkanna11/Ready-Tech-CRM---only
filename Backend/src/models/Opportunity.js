@@ -98,6 +98,7 @@ const opportunityProductSchema = new Schema(
 
 const opportunitySchema = new Schema(
   {
+    workspace: { type: Schema.Types.ObjectId, ref: 'Workspace', default: null, index: true, immutable: true },
     // --------------------------------------------------
     // BASIC INFORMATION
     // --------------------------------------------------

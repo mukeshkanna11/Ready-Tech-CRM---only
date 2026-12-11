@@ -25,6 +25,12 @@ let isConnected = false;
 // ======================================================
 
 const connectDB = async () => {
+  if (env.isTest && !env.mongoUri) {
+    throw new Error(
+      'MongoDB connections are disabled in unit test mode; use the guarded integration-test command.',
+    );
+  }
+
   if (isConnected && mongoose.connection.readyState === 1) {
     logger.info('MongoDB already connected');
     return mongoose.connection;
@@ -72,10 +78,12 @@ const connectDB = async () => {
   } catch (error) {
     isConnected = false;
 
-    logger.error(
-      `MongoDB connection failed: ${error.message}`,
-      error.stack
-    );
+    if (env.isTest) {
+      logger.error('MongoDB test connection failed; URI and driver details redacted.');
+      throw new Error('MongoDB test connection failed; URI and driver details redacted.');
+    }
+
+    logger.error(`MongoDB connection failed: ${error.message}`, error.stack);
 
     throw error;
   }
@@ -168,10 +176,12 @@ mongoose.connection.on(
 mongoose.connection.on(
   'error',
   (error) => {
-    logger.error(
-      `MongoDB error: ${error.message}`,
-      error.stack
-    );
+    if (env.isTest) {
+      logger.error('MongoDB test connection error; URI and driver details redacted.');
+      return;
+    }
+
+    logger.error(`MongoDB error: ${error.message}`, error.stack);
   }
 );
 

@@ -4,6 +4,7 @@ const Lead = require("../models/Lead");
 const Activity = require("../models/Activity");
 const User = require("../models/User");
 const Company = require("../models/Company");
+const Workspace = require("../models/Workspace");
 
 const asyncHandler =
   require("../utils/asyncHandler");
@@ -14,6 +15,7 @@ const ApiError =
 const {
   sendSuccess,
 } = require("../utils/apiResponse");
+const tenantContext = require("../tenancy/context");
 
 const {
   sendEmail,
@@ -147,18 +149,9 @@ const createPublicLead =
       );
     }
 
-    const [
-      defaultUser,
-      defaultCompany,
-    ] = await Promise.all([
-      User.findById(defaultUserId)
-        .select("_id name email isActive workspace")
-        .lean(),
-
-      Company.findById(defaultCompanyId)
-        .select("_id name")
-        .lean(),
-    ]);
+    const defaultUser = await User.findById(defaultUserId)
+      .select("_id name email isActive workspace")
+      .lean();
 
     if (!defaultUser) {
       throw new ApiError(
@@ -176,12 +169,24 @@ const createPublicLead =
       );
     }
 
-    if (!defaultCompany) {
+    const workspace = defaultUser.workspace || null;
+    if (!workspace) {
       throw new ApiError(
         500,
-        "Default CRM company was not found",
-        "DEFAULT_LEAD_COMPANY_NOT_FOUND"
+        "Default lead owner must have a workspace assigned",
+        "DEFAULT_LEAD_OWNER_WORKSPACE_REQUIRED"
       );
+    }
+    if (!(await Workspace.exists({ _id: workspace, status: "ACTIVE" }))) {
+      throw new ApiError(503, "Default lead owner workspace is inactive or unavailable", "DEFAULT_LEAD_WORKSPACE_INVALID");
+    }
+
+    tenantContext.setSystemWorkspace(workspace);
+    const defaultCompany = await Company.findOne({ _id: defaultCompanyId, workspace })
+      .select("_id name")
+      .lean();
+    if (!defaultCompany) {
+      throw new ApiError(500, "Default CRM company was not found in the owner's workspace", "DEFAULT_LEAD_COMPANY_NOT_FOUND");
     }
 
     // -----------------------------------------
@@ -189,9 +194,6 @@ const createPublicLead =
     // -----------------------------------------
 
     // Public leads belong to the default owner's workspace.
-    const workspace =
-      defaultUser.workspace || null;
-
     let lead = await Lead.findOne({
       email: cleanEmail,
       workspace,

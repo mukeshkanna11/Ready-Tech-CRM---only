@@ -7,6 +7,7 @@ const mongoose = require('mongoose');
 
 const auditLogSchema = new mongoose.Schema(
   {
+    workspace: { type: mongoose.Schema.Types.ObjectId, ref: 'Workspace', default: null, index: true, immutable: true },
     // ====================================================
     // USER
     // User who performed the action

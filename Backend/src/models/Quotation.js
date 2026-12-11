@@ -118,6 +118,7 @@ const quotationItemSchema = new Schema(
 
 const quotationSchema = new Schema(
   {
+    workspace: { type: Schema.Types.ObjectId, ref: 'Workspace', default: null, index: true, immutable: true },
     // --------------------------------------------------------
     // IDENTIFICATION
     // --------------------------------------------------------

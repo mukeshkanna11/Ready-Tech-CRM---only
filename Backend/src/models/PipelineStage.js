@@ -11,10 +11,10 @@ const mongoose = require('mongoose');
 
 const pipelineStageSchema = new mongoose.Schema(
   {
+    workspace: { type: mongoose.Schema.Types.ObjectId, ref: 'Workspace', default: null, index: true, immutable: true },
     key: {
       type: String,
       required: [true, 'Stage key is required'],
-      unique: true,
       uppercase: true,
       trim: true,
       match: [/^[A-Z][A-Z0-9_]{1,49}$/, 'Invalid stage key'],
@@ -49,6 +49,8 @@ const pipelineStageSchema = new mongoose.Schema(
     timestamps: true,
   },
 );
+
+pipelineStageSchema.index({ workspace: 1, key: 1 }, { unique: true });
 
 module.exports =
   mongoose.models.PipelineStage ||

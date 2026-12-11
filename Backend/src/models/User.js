@@ -80,6 +80,7 @@ const userSchema = new mongoose.Schema(
       ref: 'Workspace',
       default: null,
       index: true,
+      immutable: true,
     },
 
 

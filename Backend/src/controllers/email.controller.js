@@ -8,6 +8,7 @@ const asyncHandler = require("../utils/asyncHandler");
 const ApiError = require("../utils/ApiError");
 const { sendSuccess } = require("../utils/apiResponse");
 const logger = require("../config/logger");
+const tenantContext = require("../tenancy/context");
 // Accessed through the module object so the provider can be swapped in tests.
 const emailService = require("../services/email.service");
 const {
@@ -437,13 +438,15 @@ const sendCampaign = asyncHandler(async (req, res) => {
   // Keep only what the background job needs from the request.
   const jobReq = { user: req.user };
   setImmediate(() => {
-    processCampaign(jobReq, claimed._id).catch((error) => {
-      logger.error("Campaign send failed", error);
-      EmailCampaign.updateOne(
-        { _id: claimed._id, status: "SENDING" },
-        { $set: { status: "FAILED", completedAt: new Date() } },
-      ).catch(() => {});
-    });
+    tenantContext.runAsWorkspace(req.user.workspace, () =>
+      processCampaign(jobReq, claimed._id).catch((error) => {
+        logger.error("Campaign send failed", error);
+        EmailCampaign.updateOne(
+          { _id: claimed._id, status: "SENDING" },
+          { $set: { status: "FAILED", completedAt: new Date() } },
+        ).catch(() => {});
+      }),
+    );
   });
 
   sendSuccess(res, campaignSummary(claimed), "Campaign is sending", 202);

@@ -118,7 +118,7 @@ exports.reorder = asyncHandler(async (req, res) => {
 
   await PipelineStage.bulkWrite(
     ids.map((id, index) => ({
-      updateOne: { filter: { _id: id }, update: { $set: { order: index + 1 } } },
+      updateOne: { filter: { _id: id, workspace: req.user.workspace }, update: { $set: { order: index + 1 } } },
     })),
   );
 

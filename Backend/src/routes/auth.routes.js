@@ -36,9 +36,21 @@ router.post(
 );
 
 router.post(
+  '/mobile/login',
+  loginLimiter,
+  controller.mobileLogin
+);
+
+router.post(
   '/refresh',
   authLimiter,
   controller.refresh
+);
+
+router.post(
+  '/mobile/refresh',
+  authLimiter,
+  controller.mobileRefresh
 );
 
 
@@ -56,6 +68,12 @@ router.post(
   '/logout',
   authenticate,
   controller.logout
+);
+
+router.post(
+  '/mobile/logout',
+  authenticate,
+  controller.mobileLogout
 );
 
 router.post(

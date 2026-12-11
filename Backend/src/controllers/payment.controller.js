@@ -6,6 +6,7 @@ const Invoice = require('../models/Invoice');
 const asyncHandler = require('../utils/asyncHandler');
 const ApiError = require('../utils/ApiError');
 const { sendSuccess } = require('../utils/apiResponse');
+const { syncPaymentStatus } = require('../services/invoice.service');
 
 // ======================================================
 // HELPERS
@@ -234,49 +235,88 @@ const create = asyncHandler(async (req, res) => {
   let paymentNumber;
   let payment;
 
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
+  const PAYMENT_NUMBER_ATTEMPTS = 3;
+  const actor = req.user?._id || req.user?.id || null;
+
+  for (let attempt = 1; attempt <= PAYMENT_NUMBER_ATTEMPTS; attempt += 1) {
     paymentNumber = await generatePaymentNumber();
+    const session = await mongoose.startSession();
 
     try {
-      payment = await Payment.create({
-        paymentNumber,
-        invoice: invoice._id,
-        company: invoice.company,
-        contact: invoice.contact,
-        owner:
-          invoice.owner ||
-          req.user?._id ||
-          req.user?.id ||
-          null,
-        amount: paymentAmount,
-        paymentDate: parsedPaymentDate,
-        paymentMethod: normalizedMethod,
-        transactionReference:
-          transactionReference || '',
-        chequeNumber: chequeNumber || '',
-        bankName: bankName || '',
-        currency:
-          currency ||
-          invoice.currency ||
-          'INR',
-        notes: notes || '',
-        status: normalizedStatus,
-        createdBy:
-          req.user?._id ||
-          req.user?.id ||
-          null,
+      await session.withTransaction(async () => {
+        if (affectsInvoice) {
+          const newAmountPaid = currentPaid + paymentAmount;
+          const newBalanceDue = Math.max(
+            0,
+            Number(invoice.grandTotal || 0) - newAmountPaid
+          );
+
+          const updatedInvoice = await Invoice.findOneAndUpdate(
+            {
+              _id: invoice._id,
+              status: { $ne: 'CANCELLED' },
+              amountPaid: invoice.amountPaid,
+              grandTotal: invoice.grandTotal,
+            },
+            {
+              $set: {
+                amountPaid: newAmountPaid,
+                balanceDue: newBalanceDue,
+                status: newBalanceDue === 0
+                  ? 'PAID'
+                  : 'PARTIALLY_PAID',
+              },
+            },
+            {
+              new: true,
+              runValidators: true,
+              session,
+            }
+          );
+
+          if (!updatedInvoice) {
+            throw new ApiError(
+              409,
+              'Invoice was changed by another request. Please reload and try again.',
+              'INVOICE_CONFLICT'
+            );
+          }
+        }
+
+        const created = await Payment.create([{
+          paymentNumber,
+          invoice: invoice._id,
+          company: invoice.company,
+          contact: invoice.contact,
+          owner: invoice.owner || actor,
+          amount: paymentAmount,
+          paymentDate: parsedPaymentDate,
+          paymentMethod: normalizedMethod,
+          transactionReference: transactionReference || '',
+          chequeNumber: chequeNumber || '',
+          bankName: bankName || '',
+          currency: currency || invoice.currency || 'INR',
+          notes: notes || '',
+          status: normalizedStatus,
+          createdBy: actor,
+        }], { session });
+
+        payment = created[0];
       });
 
       break;
     } catch (error) {
-      if (
-        error?.code === 11000 &&
-        attempt < 3
-      ) {
-        continue;
-      }
+      const duplicateNumber = error?.code === 11000
+        && (
+          error?.keyPattern?.paymentNumber
+          || error?.keyValue?.paymentNumber
+        );
 
-      throw error;
+      if (!duplicateNumber || attempt === PAYMENT_NUMBER_ATTEMPTS) {
+        throw error;
+      }
+    } finally {
+      await session.endSession();
     }
   }
 
@@ -286,37 +326,6 @@ const create = asyncHandler(async (req, res) => {
       'Unable to generate payment number',
       'PAYMENT_NUMBER_ERROR'
     );
-  }
-
-  // ----------------------------------------------------
-  // UPDATE INVOICE
-  // ----------------------------------------------------
-
-  if (affectsInvoice) {
-    const newAmountPaid =
-      currentPaid + paymentAmount;
-
-    const newBalanceDue = Math.max(
-      0,
-      Number(invoice.grandTotal || 0) -
-        newAmountPaid
-    );
-
-    invoice.amountPaid = newAmountPaid;
-    invoice.balanceDue = newBalanceDue;
-
-    if (newBalanceDue === 0) {
-      invoice.status = 'PAID';
-    } else if (newAmountPaid > 0) {
-      invoice.status = 'PARTIALLY_PAID';
-    } else if (
-      invoice.dueDate &&
-      new Date(invoice.dueDate) < new Date()
-    ) {
-      invoice.status = 'OVERDUE';
-    }
-
-    await invoice.save();
   }
 
   const populated = await populatePayment(
@@ -511,111 +520,118 @@ const cancel = asyncHandler(async (req, res) => {
   const { id } = req.params;
 
   if (!isValidObjectId(id)) {
-    throw new ApiError(
-      400,
-      'Invalid payment ID',
-      'INVALID_PAYMENT_ID'
-    );
+    throw new ApiError(400, 'Invalid payment ID', 'INVALID_PAYMENT_ID');
   }
 
-  const payment = await Payment.findById(id);
+  const actor = req.user?._id || req.user?.id || null;
+  const session = await mongoose.startSession();
+  let cancelledPayment;
 
-  if (!payment) {
-    throw new ApiError(
-      404,
-      'Payment not found',
-      'PAYMENT_NOT_FOUND'
-    );
+  try {
+    await session.withTransaction(async () => {
+      const payment = await Payment.findById(id).session(session);
+
+      if (!payment) {
+        throw new ApiError(404, 'Payment not found', 'PAYMENT_NOT_FOUND');
+      }
+
+      if (payment.status === 'CANCELLED') {
+        throw new ApiError(400, 'Payment is already cancelled', 'PAYMENT_CANCELLED');
+      }
+
+      const wasCompleted = payment.status === 'COMPLETED';
+
+      const updatedPayment = await Payment.findOneAndUpdate(
+        {
+          _id: payment._id,
+          status: payment.status,
+        },
+        {
+          $set: {
+            status: 'CANCELLED',
+            updatedBy: actor,
+          },
+        },
+        {
+          new: true,
+          runValidators: true,
+          session,
+        }
+      );
+
+      if (!updatedPayment) {
+        throw new ApiError(
+          409,
+          'Payment was changed by another request. Please reload and try again.',
+          'PAYMENT_CONFLICT'
+        );
+      }
+
+      if (wasCompleted) {
+        const invoice = await Invoice.findById(payment.invoice).session(session);
+
+        if (!invoice) {
+          throw new ApiError(404, 'Related invoice not found', 'INVOICE_NOT_FOUND');
+        }
+
+        const originalAmountPaid = Number(invoice.amountPaid || 0);
+        const originalGrandTotal = Number(invoice.grandTotal || 0);
+        const originalInvoiceStatus = invoice.status;
+
+        invoice.amountPaid = Math.max(
+          0,
+          originalAmountPaid - Number(payment.amount || 0)
+        );
+
+        await syncPaymentStatus(invoice, { save: false });
+
+        const updatedInvoice = await Invoice.findOneAndUpdate(
+          {
+            _id: invoice._id,
+            amountPaid: originalAmountPaid,
+            grandTotal: originalGrandTotal,
+            status: originalInvoiceStatus,
+          },
+          {
+            $set: {
+              amountPaid: invoice.amountPaid,
+              balanceDue: invoice.balanceDue,
+              status: invoice.status,
+            },
+          },
+          {
+            new: true,
+            runValidators: true,
+            session,
+          }
+        );
+
+        if (!updatedInvoice) {
+          throw new ApiError(
+            409,
+            'Invoice was changed by another request. Please reload and try again.',
+            'INVOICE_CONFLICT'
+          );
+        }
+      }
+
+      cancelledPayment = updatedPayment;
+    });
+  } finally {
+    await session.endSession();
   }
-
-  if (payment.status === 'CANCELLED') {
-    throw new ApiError(
-      400,
-      'Payment is already cancelled',
-      'PAYMENT_CANCELLED'
-    );
-  }
-
-  if (payment.status !== 'COMPLETED') {
-    payment.status = 'CANCELLED';
-
-    payment.updatedBy =
-      req.user?._id ||
-      req.user?.id ||
-      null;
-
-    await payment.save();
-
-    return sendSuccess(
-      res,
-      payment,
-      'Payment cancelled successfully'
-    );
-  }
-
-  const invoice = await Invoice.findById(
-    payment.invoice
-  );
-
-  if (!invoice) {
-    throw new ApiError(
-      404,
-      'Related invoice not found',
-      'INVOICE_NOT_FOUND'
-    );
-  }
-
-  const newAmountPaid = Math.max(
-    0,
-    Number(invoice.amountPaid || 0) -
-      Number(payment.amount || 0)
-  );
-
-  const newBalanceDue = Math.max(
-    0,
-    Number(invoice.grandTotal || 0) -
-      newAmountPaid
-  );
-
-  invoice.amountPaid = newAmountPaid;
-  invoice.balanceDue = newBalanceDue;
-
-  if (newAmountPaid === 0) {
-    if (
-      invoice.dueDate &&
-      new Date(invoice.dueDate) < new Date()
-    ) {
-      invoice.status = 'OVERDUE';
-    } else {
-      invoice.status = 'SENT';
-    }
-  } else if (newBalanceDue > 0) {
-    invoice.status = 'PARTIALLY_PAID';
-  }
-
-  await invoice.save();
-
-  payment.status = 'CANCELLED';
-
-  payment.updatedBy =
-    req.user?._id ||
-    req.user?.id ||
-    null;
-
-  await payment.save();
 
   const populated = await populatePayment(
-    Payment.findById(payment._id)
+    Payment.findById(cancelledPayment._id)
   );
 
   return sendSuccess(
     res,
     populated,
-    'Payment cancelled and invoice balance restored'
+    'Payment cancelled successfully'
   );
 });
 
-// ======================================================
 // INVOICE PAYMENT HISTORY
 // GET /api/v1/payments/invoice/:invoiceId
 // ======================================================
@@ -670,6 +686,7 @@ const invoiceHistory = asyncHandler(
 // ======================================================
 
 module.exports = {
+  generatePaymentNumber,
   create,
   list,
   getById,

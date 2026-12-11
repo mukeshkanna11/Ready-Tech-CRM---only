@@ -6,6 +6,10 @@ const helmet = require('helmet');
 const compression = require('compression');
 const cookieParser = require('cookie-parser');
 const morgan = require('morgan');
+const mongoose = require('mongoose');
+
+// Install tenant query hooks before loading any model-backed routes.
+mongoose.plugin(require('./tenancy/tenantPlugin'));
 
 const env = require('./config/env');
 const { apiLimiter } = require('./middleware/rateLimit.middleware');
@@ -44,6 +48,7 @@ const emailWebhookRoutes =
 const publicLeadRoutes = require('./routes/publicLead.routes');
 const dataTransferRoutes = require('./routes/dataTransfer.routes');
 const app = express();
+app.use(require('./tenancy/context').runRequest);
 
 app.disable('x-powered-by');
 

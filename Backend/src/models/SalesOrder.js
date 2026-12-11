@@ -131,6 +131,7 @@ const salesOrderItemSchema = new mongoose.Schema(
 
 const salesOrderSchema = new mongoose.Schema(
   {
+    workspace: { type: mongoose.Schema.Types.ObjectId, ref: 'Workspace', default: null, index: true, immutable: true },
     // --------------------------------------------------
     // ORDER IDENTIFICATION
     // --------------------------------------------------

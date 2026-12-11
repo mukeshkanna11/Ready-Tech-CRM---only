@@ -1,0 +1,43 @@
+{
+  "expo": {
+    "name": "ReadyTech CRM",
+    "slug": "readytech-crm-mobile",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/images/readytech-logo.png",
+    "scheme": "readytechcrm",
+    "userInterfaceStyle": "automatic",
+    "ios": {
+      "icon": "./assets/images/readytech-logo.png"
+    },
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#17233C",
+        "foregroundImage": "./assets/images/readytech-logo.png",
+        "monochromeImage": "./assets/images/readytech-logo.png"
+      },
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "output": "static",
+      "favicon": "./assets/images/readytech-logo.png"
+    },
+    "plugins": [
+      "expo-router",
+      [
+        "expo-splash-screen",
+        {
+          "backgroundColor": "#17233C",
+          "image": "./assets/images/readytech-logo.png",
+          "imageWidth": 180
+        }
+      ],
+      "expo-secure-store",
+      "expo-sharing"
+    ],
+    "experiments": {
+      "typedRoutes": true,
+      "reactCompiler": true
+    }
+  }
+}
