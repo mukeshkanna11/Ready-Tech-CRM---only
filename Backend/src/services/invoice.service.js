@@ -301,7 +301,8 @@ const calculateInvoiceTotals = (
 // ======================================================
 
 const getInvoiceNumber = async (
-  requestedNumber
+  requestedNumber,
+  { session } = {}
 ) => {
   const supplied =
     normalizeString(requestedNumber);
@@ -313,18 +314,23 @@ const getInvoiceNumber = async (
   const prefix =
     `INV-${new Date().getFullYear()}-`;
 
-  const last =
-    await Invoice.findOne({
-      invoiceNumber: {
-        $regex:
-          `^${prefix}\\d+$`,
-      },
+  let query = Invoice.findOne({
+    invoiceNumber: {
+      $regex:
+        `^${prefix}\\d+$`,
+    },
+  });
+
+  if (session) {
+    query = query.session(session);
+  }
+
+  const last = await query
+    .sort({
+      invoiceNumber: -1,
     })
-      .sort({
-        invoiceNumber: -1,
-      })
-      .select('invoiceNumber')
-      .lean();
+    .select('invoiceNumber')
+    .lean();
 
   let next = 1;
 
@@ -360,7 +366,8 @@ const getInvoiceNumber = async (
 // ======================================================
 
 const prepareInvoice = async (
-  payload = {}
+  payload = {},
+  { session } = {}
 ) => {
   const data = {
     ...payload,
@@ -372,7 +379,8 @@ const prepareInvoice = async (
 
   data.invoiceNumber =
     await getInvoiceNumber(
-      payload.invoiceNumber
+      payload.invoiceNumber,
+      { session }
     );
 
   // ----------------------------------------------------
@@ -541,10 +549,18 @@ const buildInvoiceFromSalesOrder = async (
   salesOrderId,
   overrides = {}
 ) => {
+  const { session, ...invoiceOverrides } = overrides;
+
+  let salesOrderQuery =
+    SalesOrder.findById(salesOrderId);
+
+  if (session) {
+    salesOrderQuery =
+      salesOrderQuery.session(session);
+  }
+
   const salesOrder =
-    await SalesOrder.findById(
-      salesOrderId
-    ).lean();
+    await salesOrderQuery.lean();
 
   if (!salesOrder) {
     throw new ApiError(
@@ -612,8 +628,8 @@ const buildInvoiceFromSalesOrder = async (
 
     status: 'DRAFT',
 
-    ...overrides,
-  });
+    ...invoiceOverrides,
+  }, { session });
 };
 
 

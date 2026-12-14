@@ -4,8 +4,116 @@ const mongoose = require('mongoose');
 
 const Automation = require('../models/automation.model');
 const AutomationExecution = require('../models/automationExecution.model');
+const User = require('../models/User');
 
 const getUserId = (req) => req.user?._id || req.user?.id;
+
+const validateAutomationOwners = async (actions, workspace) => {
+  if (!Array.isArray(actions)) return true;
+
+  const workspaceId = workspace?._id || workspace;
+  if (!mongoose.isObjectIdOrHexString(workspaceId)) return false;
+
+  for (const action of actions) {
+    if (action?.type !== 'ASSIGN_OWNER') continue;
+
+    const ownerId = action.config?.ownerId;
+    if (ownerId === undefined || ownerId === null || ownerId === '') continue;
+
+    if (typeof ownerId !== 'string' || !mongoose.isObjectIdOrHexString(ownerId)) {
+      return false;
+    }
+
+    const exists = await User.exists({
+      _id: ownerId,
+      workspace: workspaceId,
+    });
+
+    if (!exists) return false;
+  }
+
+  return true;
+};
+
+const invalidAutomationOwnerResponse = (res) => res.status(400).json({
+  success: false,
+  message: 'Owner ID is invalid or not available in this workspace',
+  error: { code: 'INVALID_AUTOMATION_OWNER' },
+});
+
+
+// AutomationExecution.recordId/inputData have no schema ref, so the tenant plugin cannot
+// validate a client-supplied record ID. A test run may only carry an ID that resolves inside
+// the caller's workspace (Model.exists is workspace-scoped by the tenant plugin).
+// Modules without a backing model (CLIENT, DEAL, INVENTORY, PURCHASE_ORDER, EXPENSE,
+// EMPLOYEE) cannot be verified, so a supplied ID for them is rejected.
+const RECORD_MODELS = {
+  LEAD: 'Lead',
+  CONTACT: 'Contact',
+  OPPORTUNITY: 'Opportunity',
+  TASK: 'Task',
+  SALES_ORDER: 'SalesOrder',
+  INVOICE: 'Invoice',
+  PAYMENT: 'Payment',
+  PRODUCT: 'Product',
+};
+
+const hasRecordId = (value) => value !== undefined && value !== null && value !== '';
+
+const isWorkspaceRecordId = async (moduleName, candidate) => {
+  if (!mongoose.Types.ObjectId.isValid(candidate)) return false;
+  const RecordModel = mongoose.models[RECORD_MODELS[moduleName]];
+  if (!RecordModel) return false;
+  return Boolean(await RecordModel.exists({ _id: candidate }));
+};
+
+// Only values at the module schema's ref paths (including nested sub-document arrays such
+// as items[].product) are treated as record IDs; other inputData strings are plain data.
+const collectInputReferences = (schema, value, refs = []) => {
+  if (!value || typeof value !== 'object') return refs;
+  schema.eachPath((path, schemaType) => {
+    if (path === '_id') return;
+    const current = path.split('.').reduce((node, key) => node?.[key], value);
+    if (!hasRecordId(current)) return;
+    const items = Array.isArray(current) ? current : [current];
+    const ref = schemaType.options?.ref || schemaType.caster?.options?.ref || schemaType.$embeddedSchemaType?.options?.ref;
+    if (ref) {
+      items.forEach((item) => refs.push({ ref, id: item?._id ?? item }));
+    }
+    const childSchema = schemaType.schema || schemaType.$embeddedSchemaType?.schema;
+    if (childSchema) items.forEach((item) => collectInputReferences(childSchema, item, refs));
+  });
+  return refs;
+};
+
+// Every referenced record must exist in the caller's workspace (countDocuments is
+// workspace-scoped by the tenant plugin). Malformed IDs and refs to unregistered models
+// (e.g. Product.vendor/warehouse) cannot be verified and fail. Modules without a backing
+// model have no schema to identify references, so only inputData._id is checked for them.
+const hasOnlyWorkspaceReferences = async (moduleName, inputData, workspace) => {
+  const RecordModel = mongoose.models[RECORD_MODELS[moduleName]];
+  if (!RecordModel) return true;
+  const idsByModel = new Map();
+  for (const { ref, id } of collectInputReferences(RecordModel.schema, inputData)) {
+    if (!hasRecordId(id)) continue;
+    if (typeof ref !== 'string' || !mongoose.isObjectIdOrHexString(id)) return false;
+    const normalizedId = String(new mongoose.Types.ObjectId(String(id)));
+    if (ref === 'Workspace') {
+      if (!workspace || normalizedId !== String(workspace._id || workspace)) return false;
+      continue;
+    }
+    const Target = mongoose.models[ref];
+    if (!Target) return false;
+    if (!Target.schema.path('workspace')) continue; // global configuration, not workspace-owned
+    if (!idsByModel.has(ref)) idsByModel.set(ref, new Set());
+    idsByModel.get(ref).add(normalizedId);
+  }
+  for (const [ref, ids] of idsByModel) {
+    const found = await mongoose.models[ref].countDocuments({ _id: { $in: [...ids] } });
+    if (found !== ids.size) return false;
+  }
+  return true;
+};
 
 const getPagination = (req) => {
   const page = Math.max(Number(req.query.page) || 1, 1);
@@ -27,6 +135,10 @@ const getPagination = (req) => {
 exports.createAutomation = async (req, res) => {
   try {
     const userId = getUserId(req);
+
+    if (!(await validateAutomationOwners(req.body.actions, req.user?.workspace))) {
+      return invalidAutomationOwnerResponse(res);
+    }
 
     const automation = await Automation.create({
       ...req.body,
@@ -175,6 +287,13 @@ exports.updateAutomation = async (req, res) => {
         success: false,
         message: 'Invalid automation ID',
       });
+    }
+
+    if (
+      Object.prototype.hasOwnProperty.call(req.body, 'actions') &&
+      !(await validateAutomationOwners(req.body.actions, req.user?.workspace))
+    ) {
+      return invalidAutomationOwnerResponse(res);
     }
 
     const automation = await Automation.findOneAndUpdate(
@@ -382,6 +501,10 @@ exports.duplicateAutomation = async (req, res) => {
       });
     }
 
+    if (!(await validateAutomationOwners(source.actions, req.user?.workspace))) {
+      return invalidAutomationOwnerResponse(res);
+    }
+
     delete source._id;
     delete source.createdAt;
     delete source.updatedAt;
@@ -435,16 +558,31 @@ exports.testAutomation = async (req, res) => {
     }
 
     const inputData = req.body?.data || req.body || {};
+    const recordId = inputData?._id;
+
+    // One response for invalid, missing, foreign and unverifiable IDs, so the
+    // endpoint cannot be used to probe other workspaces.
+    if (
+      (hasRecordId(recordId) &&
+        !(await isWorkspaceRecordId(automation.module, recordId))) ||
+      !(await hasOnlyWorkspaceReferences(
+        automation.module,
+        inputData,
+        req.user?.workspace
+      ))
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Record ID is invalid or not available in this workspace',
+        error: { code: 'INVALID_AUTOMATION_RECORD' },
+      });
+    }
 
     const execution = await AutomationExecution.create({
       automation: automation._id,
       triggerEvent: automation.trigger.event,
       module: automation.module,
-      recordId: mongoose.Types.ObjectId.isValid(
-        inputData._id
-      )
-        ? inputData._id
-        : null,
+      recordId: hasRecordId(recordId) ? recordId : null,
       status: 'RUNNING',
       inputData,
       startedAt: new Date(),

@@ -5,6 +5,7 @@ const mongoose = require('mongoose');
 const PDFDocument = require('pdfkit');
 
 const Invoice = require('../models/Invoice');
+const SalesOrder = require('../models/SalesOrder');
 const Payment = require('../models/Payment');
 const { generatePaymentNumber } = require('./payment.controller');
 
@@ -98,6 +99,29 @@ const base = createCrudController({
   // NOTE: create is implemented below (not via the
   // factory) so a duplicate invoice number can be
   // retried, so no transformCreate is needed here.
+
+  beforeDelete: async (existing) => {
+    if (Number(existing.amountPaid || 0) > 0) {
+      throw new ApiError(
+        409,
+        'This invoice cannot be deleted because payments have been recorded. Cancel or resolve the payments first.',
+        'INVOICE_HAS_PAYMENTS'
+      );
+    }
+
+    const linkedPayment = await Payment.exists({
+      invoice: existing._id,
+      workspace: existing.workspace,
+    });
+
+    if (linkedPayment) {
+      throw new ApiError(
+        409,
+        'This invoice cannot be deleted because linked payment records exist.',
+        'INVOICE_HAS_PAYMENTS'
+      );
+    }
+  },
 
   transformUpdate: async (
     body,
@@ -302,49 +326,129 @@ const createFromSalesOrder = asyncHandler(
       );
     }
 
-    const payload =
-      await buildInvoiceFromSalesOrder(
-        salesOrderId,
-        {
-          owner:
-            req.body?.owner ||
-            req.user?._id ||
-            req.user?.id ||
-            null,
+    const overrides = {
+      owner:
+        req.body?.owner ||
+        req.user?._id ||
+        req.user?.id ||
+        null,
 
-          ...(req.body?.issueDate
-            ? {
-                issueDate:
-                  req.body.issueDate,
-              }
-            : {}),
+      ...(req.body?.issueDate
+        ? { issueDate: req.body.issueDate }
+        : {}),
 
-          ...(req.body?.dueDate
-            ? {
-                dueDate:
-                  req.body.dueDate,
-              }
-            : {}),
+      ...(req.body?.dueDate
+        ? { dueDate: req.body.dueDate }
+        : {}),
 
-          ...(req.body?.taxMode
-            ? {
-                taxMode:
-                  req.body.taxMode,
+      ...(req.body?.taxMode
+        ? { taxMode: req.body.taxMode }
+        : {}),
+    };
+
+    const MAX_ATTEMPTS = 4;
+    let lastError = null;
+    let createdInvoice = null;
+
+    for (
+      let attempt = 1;
+      attempt <= MAX_ATTEMPTS;
+      attempt += 1
+    ) {
+      const session = await mongoose.startSession();
+
+      try {
+        await session.withTransaction(async () => {
+          // A write to the Sales Order serializes invoice
+          // creation attempts for this order.
+          const lock = await SalesOrder.updateOne(
+            { _id: salesOrderId },
+            { $set: { updatedAt: new Date() } },
+            { session, timestamps: false }
+          );
+
+          if (!lock.matchedCount) {
+            throw new ApiError(
+              404,
+              'Sales order not found',
+              'SALES_ORDER_NOT_FOUND'
+            );
+          }
+
+          const existingInvoice =
+            await Invoice.findOne({
+              salesOrder: salesOrderId,
+            }).session(session);
+
+          if (existingInvoice) {
+            throw new ApiError(
+              409,
+              'An invoice already exists for this sales order',
+              'SALES_ORDER_ALREADY_INVOICED'
+            );
+          }
+
+          const payload =
+            await buildInvoiceFromSalesOrder(
+              salesOrderId,
+              {
+                ...overrides,
+                session,
               }
-            : {}),
+            );
+
+          const [invoice] = await Invoice.create(
+            [payload],
+            { session }
+          );
+
+          createdInvoice = invoice;
+        });
+
+        break;
+      } catch (error) {
+        const isDuplicateNumber =
+          error?.code === 11000 &&
+          (
+            error?.keyPattern?.invoiceNumber ||
+            error?.keyValue?.invoiceNumber
+          );
+
+        if (!isDuplicateNumber) {
+          throw error;
         }
+
+        lastError = error;
+        createdInvoice = null;
+
+        if (attempt === MAX_ATTEMPTS) {
+          throw new ApiError(
+            409,
+            'Could not allocate a unique invoice number. Please retry.',
+            'INVOICE_NUMBER_CONFLICT',
+            lastError?.keyValue || null
+          );
+        }
+      } finally {
+        await session.endSession();
+      }
+    }
+
+    if (!createdInvoice) {
+      throw new ApiError(
+        409,
+        'Could not create an invoice for this sales order',
+        'INVOICE_CREATION_CONFLICT'
       );
+    }
 
-    const invoice =
-      await Invoice.create(payload);
-
-    await invoice.populate(
+    await createdInvoice.populate(
       POPULATE_PATHS
     );
 
     return sendSuccess(
       res,
-      invoice,
+      createdInvoice,
       'Invoice created from sales order successfully',
       201
     );

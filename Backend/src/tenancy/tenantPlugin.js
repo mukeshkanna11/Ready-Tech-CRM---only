@@ -22,17 +22,19 @@ const requestState = (modelName) => {
 const stripWorkspaceMutation = (update, workspace) => {
   if (!update || typeof update !== 'object') return update;
   const operatorUpdate = Object.keys(update).some((key) => key.startsWith('$'));
+  // Plain top-level keys are always stripped: Mongoose casts them into $set even when the
+  // update also has operators (e.g. the timestamps hook adds $set.updatedAt before this runs).
+  delete update.workspace;
+  for (const key of Object.keys(update)) {
+    if (key.startsWith('workspace.')) delete update[key];
+  }
   if (!operatorUpdate) {
-    delete update.workspace;
-    for (const key of Object.keys(update)) {
-      if (key.startsWith('workspace.')) delete update[key];
-    }
     if (workspace) update.workspace = new mongoose.Types.ObjectId(workspace);
     return update;
   }
 
   for (const [operator, fields] of Object.entries(update)) {
-    if (!fields || typeof fields !== 'object') continue;
+    if (!operator.startsWith('$') || !fields || typeof fields !== 'object') continue;
     for (const [path, value] of Object.entries(fields)) {
       if (path === 'workspace' || path.startsWith('workspace.') || (operator === '$rename' && String(value).startsWith('workspace'))) {
         delete fields[path];
@@ -105,7 +107,9 @@ const updateReferenceValues = (schema, update) => {
   const isOperator = Object.keys(update).some((key) => key.startsWith('$'));
   if (!isOperator) return update;
   const candidate = {};
-  for (const [operator, fields] of Object.entries(update)) {
+  for (const [key, entry] of Object.entries(update)) {
+    // A plain key in a mixed update is cast by Mongoose as $set, so validate it the same way.
+    const [operator, fields] = key.startsWith('$') ? [key, entry] : ['$set', { [key]: entry }];
     if (!fields || typeof fields !== 'object') continue;
     for (const [path, value] of Object.entries(fields)) {
       const normalizedPath = path.replace(/\.\d+(?=\.|$)/g, '');
@@ -231,14 +235,18 @@ const tenantPlugin = (schema) => {
     }
   });
 
-  schema.pre('insertMany', function enforceTenantOnInsertMany(next, docs) {
+  // Mongoose 9 (kareem 3) invokes insertMany pre hooks as fn.apply(Model, [docs]);
+  // there is no `next` callback, and `docs` may be a single object (normalized later).
+  schema.pre('insertMany', async function enforceTenantOnInsertMany(docs) {
     const state = requestState(this.modelName);
-    if (!state) return next();
-    if (!state.workspace) return next(new ApiError(403, 'A workspace is required for CRM data access', 'WORKSPACE_REQUIRED'));
-    return Promise.all(docs.map(async (doc) => {
+    if (!state) return;
+    if (!state.workspace) throw new ApiError(403, 'A workspace is required for CRM data access', 'WORKSPACE_REQUIRED');
+    const list = Array.isArray(docs) ? docs : [docs];
+    for (const doc of list) {
+      if (!doc || typeof doc !== 'object') continue;
       doc.workspace = new mongoose.Types.ObjectId(state.workspace);
       await assertTenantReferences(this.schema, doc, state.workspace);
-    })).then(() => next(), next);
+    }
   });
 
   schema.pre('bulkWrite', async function enforceTenantBulkWrite(operations) {

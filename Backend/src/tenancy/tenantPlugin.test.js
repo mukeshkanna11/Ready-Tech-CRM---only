@@ -158,8 +158,8 @@ test('overrides client workspace on create and rejects cross-workspace reference
 test('scopes insertMany and bulkWrite operations, including upserts', async () => {
   await tenantContext.runAsWorkspace(workspaceA, async () => {
     const inserted = [{ name: 'forged', workspace: workspaceB }];
-    const insertHook = Model.schema.s.hooks._pres.get('insertMany').find(({ fn }) => fn.name === 'enforceTenantOnInsertMany');
-    await new Promise((resolve, reject) => insertHook.fn.call(Model, (error) => error ? reject(error) : resolve(), inserted));
+    // Same dispatch Model.insertMany uses in Mongoose 9: execPre('insertMany', Model, [docs]).
+    await Model._middleware.execPre('insertMany', Model, [inserted], { filter: ({ fn }) => fn.name === 'enforceTenantOnInsertMany' });
     assert.equal(String(inserted[0].workspace), String(workspaceA));
 
     const operations = [
