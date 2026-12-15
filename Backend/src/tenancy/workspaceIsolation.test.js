@@ -257,6 +257,83 @@ test('cross-workspace references are rejected on create, update and insertMany',
   assert.equal(String(db.contacts.find((doc) => same(doc._id, ids.contactB)).company), String(ids.companyB));
 });
 
+test('SalesOrder create rejects foreign workspace references across every reference path', async () => {
+  const SalesOrder = mongoose.model('SalesOrder');
+  const referenceCases = [
+    { field: 'items.product', model: 'Product' },
+    { field: 'quotation', model: 'Quotation' },
+    { field: 'opportunity', model: 'Opportunity' },
+    { field: 'company', model: 'Company' },
+    { field: 'contact', model: 'Contact' },
+    { field: 'owner', model: 'User' },
+    { field: 'createdBy', model: 'User' },
+    { field: 'updatedBy', model: 'User' },
+  ];
+
+  const refs = Object.fromEntries(referenceCases.map(({ field, model }) => [
+    field,
+    {
+      own: addRecord(model, WS_B),
+      foreign: addRecord(model, WS_SIVA),
+    },
+  ]));
+
+  await asB(async () => {
+    for (const { field } of referenceCases) {
+      const payload = {
+        salesOrderNumber: `WS-B-${oid()}`,
+        items: [{
+          product: refs['items.product'].own,
+          quantity: 1,
+          unitPrice: 10,
+        }],
+        quotation: refs.quotation.own,
+        opportunity: refs.opportunity.own,
+        company: refs.company.own,
+        contact: refs.contact.own,
+        owner: refs.owner.own,
+        createdBy: refs.createdBy.own,
+        updatedBy: refs.updatedBy.own,
+      };
+
+      if (field === 'items.product') {
+        payload.items[0].product = refs[field].foreign;
+      } else {
+        payload[field] = refs[field].foreign;
+      }
+
+      await assert.rejects(
+        new SalesOrder(payload).validate(),
+        { code: 'INVALID_WORKSPACE_REFERENCE' },
+        `Foreign workspace reference must be rejected: ${field}`,
+      );
+    }
+  });
+});
+
+test('filtered positional invoice product updates reject foreign workspace references', async () => {
+  const foreignProduct = addRecord('Product', WS_SIVA);
+  const ownProduct = addRecord('Product', WS_B);
+  const invoiceId = addRecord('Invoice', WS_B);
+
+  await asB(async () => {
+    await assert.rejects(
+      mongoose.model('Invoice').updateOne(
+        { _id: invoiceId },
+        { $set: { 'items.$[item].product': foreignProduct } },
+        { arrayFilters: [{ 'item._id': oid() }] },
+      ).exec(),
+      { code: 'INVALID_WORKSPACE_REFERENCE' },
+    );
+
+    await mongoose.model('Invoice').updateOne(
+      { _id: invoiceId },
+      { $set: { 'items.$[item].product': ownProduct } },
+      { arrayFilters: [{ 'item._id': oid() }] },
+    ).exec();
+  });
+});
+
 test('insertMany (real Mongoose 9 dispatch) stamps the caller workspace on array and single docs', async () => {
   const docs = [{ firstName: 'One', workspace: WS_SIVA }, { firstName: 'Two' }];
   const single = { firstName: 'Solo', workspace: WS_SIVA };

@@ -112,7 +112,7 @@ const updateReferenceValues = (schema, update) => {
     const [operator, fields] = key.startsWith('$') ? [key, entry] : ['$set', { [key]: entry }];
     if (!fields || typeof fields !== 'object') continue;
     for (const [path, value] of Object.entries(fields)) {
-      const normalizedPath = path.replace(/\.\d+(?=\.|$)/g, '');
+      const normalizedPath = path.replace(/\.(?:\d+|\$\[[^\]]+\])(?=\.|$)/g, '');
       const schemaType = schema.path(normalizedPath);
       if (schemaType?.options?.ref || schemaType?.caster?.options?.ref || schemaType?.$embeddedSchemaType?.options?.ref) {
         assignPath(candidate, normalizedPath, value);

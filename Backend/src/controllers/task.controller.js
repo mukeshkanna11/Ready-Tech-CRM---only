@@ -650,6 +650,12 @@ exports.update = asyncHandler(async (req, res) => {
     "opportunity",
   ];
 
+  const originalDueAt = task.dueAt?.getTime?.() ?? null;
+  const originalReminderAt = task.reminderAt?.getTime?.() ?? null;
+  const originalReminderEnabled = task.reminderEnabled;
+  const originalAssignedTo = String(task.assignedTo || "");
+  const originalStatus = task.status;
+
   for (const field of allowedFields) {
     if (req.body[field] !== undefined) {
       task[field] = req.body[field];
@@ -709,6 +715,49 @@ exports.update = asyncHandler(async (req, res) => {
       "dueAt cannot be earlier than startAt",
       "VALIDATION_ERROR"
     );
+  }
+
+  if (
+    task.reminderAt &&
+    Number.isNaN(task.reminderAt.getTime())
+  ) {
+    throw new ApiError(
+      400,
+      "Invalid reminderAt",
+      "VALIDATION_ERROR"
+    );
+  }
+
+  if (
+    task.reminderEnabled &&
+    task.reminderAt &&
+    task.dueAt &&
+    task.reminderAt > task.dueAt
+  ) {
+    throw new ApiError(
+      400,
+      "reminderAt cannot be later than dueAt",
+      "VALIDATION_ERROR"
+    );
+  }
+
+  const assignedToChanged =
+    originalAssignedTo !== String(task.assignedTo || "");
+
+  if (
+    originalDueAt !== (task.dueAt?.getTime?.() ?? null) ||
+    assignedToChanged ||
+    originalStatus !== task.status
+  ) {
+    task.dueReminderSentAt = null;
+  }
+
+  if (
+    originalReminderAt !== (task.reminderAt?.getTime?.() ?? null) ||
+    originalReminderEnabled !== task.reminderEnabled ||
+    assignedToChanged
+  ) {
+    task.reminderSentAt = null;
   }
 
   /*

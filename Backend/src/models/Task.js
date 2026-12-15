@@ -119,6 +119,16 @@ const taskSchema = new Schema(
       default: null,
     },
 
+    dueReminderSentAt: {
+      type: Date,
+      default: null,
+    },
+
+    reminderSentAt: {
+      type: Date,
+      default: null,
+    },
+
     // ---------------------------------------------------
     // ASSIGNMENT
     // ---------------------------------------------------
