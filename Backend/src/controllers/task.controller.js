@@ -755,7 +755,8 @@ exports.update = asyncHandler(async (req, res) => {
   if (
     originalReminderAt !== (task.reminderAt?.getTime?.() ?? null) ||
     originalReminderEnabled !== task.reminderEnabled ||
-    assignedToChanged
+    assignedToChanged ||
+    originalStatus !== task.status
   ) {
     task.reminderSentAt = null;
   }

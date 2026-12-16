@@ -638,9 +638,15 @@ exports.update = asyncHandler(
     updates.updatedBy =
       getUserId(req);
 
-    // A rescheduled reminder must fire again.
-    if (updates.reminderAt !== undefined) {
+    // Reminder changes must allow the notification to fire again.
+    if (
+      updates.reminderAt !== undefined ||
+      updates.reminderEnabled !== undefined ||
+      updates.status !== undefined ||
+      assignedTo !== undefined
+    ) {
       updates.reminderSent = false;
+      updates.reminderClaimedAt = null;
     }
 
     const activity =

@@ -26,7 +26,7 @@ const runFollowupJob = async () => forEachActiveWorkspace(async () => {
       { dueReminderSentAt: null },
       { dueReminderSentAt: { $exists: false } },
     ],
-  }).select('_id title assignedTo');
+  }).select('_id title assignedTo dueAt');
 
   let dueSent = 0;
 
@@ -39,6 +39,8 @@ const runFollowupJob = async () => forEachActiveWorkspace(async () => {
         _id: task._id,
         isDeleted: false,
         status: 'PENDING',
+        assignedTo: task.assignedTo,
+        dueAt: task.dueAt,
         dueReminderSentAt: null,
       },
       { $set: { dueReminderSentAt: claimedAt } },
@@ -87,8 +89,9 @@ const runFollowupJob = async () => forEachActiveWorkspace(async () => {
       {
         _id: task._id,
         isDeleted: false,
+        assignedTo: task.assignedTo,
         reminderEnabled: true,
-        reminderAt: { $lte: now },
+        reminderAt: task.reminderAt,
         status: { $nin: ['COMPLETED', 'CANCELLED'] },
         reminderSentAt: null,
       },
@@ -125,22 +128,38 @@ const runFollowupJob = async () => forEachActiveWorkspace(async () => {
 
 // Calendar/activity reminders: one notification per activity when reminderAt passes.
 const runActivityReminders = async () => forEachActiveWorkspace(async () => {
+  const now = new Date();
   const due = await Activity.find({
     isDeleted: false,
     reminderEnabled: true,
     reminderSent: { $ne: true },
-    reminderAt: { $lte: new Date() },
+    reminderAt: { $lte: now },
     status: { $nin: ['COMPLETED', 'CANCELLED'] },
-  }).select('_id subject scheduledAt assignedTo').limit(200);
+  }).select('_id subject scheduledAt assignedTo reminderAt reminderClaimedAt').limit(200);
 
   let sent = 0;
 
   for (const activity of due) {
     if (!activity.assignedTo || !(await User.exists({ _id: activity.assignedTo }))) continue;
     // Claim first so overlapping runs never notify twice.
+    const claimedAt = new Date();
     const claimed = await Activity.updateOne(
-      { _id: activity._id, reminderSent: { $ne: true } },
-      { $set: { reminderSent: true } },
+      {
+        _id: activity._id,
+        isDeleted: false,
+        reminderEnabled: true,
+        reminderSent: { $ne: true },
+        reminderAt: activity.reminderAt,
+        reminderClaimedAt: activity.reminderClaimedAt ?? null,
+        assignedTo: activity.assignedTo,
+        status: { $nin: ['COMPLETED', 'CANCELLED'] },
+      },
+      {
+        $set: {
+          reminderSent: true,
+          reminderClaimedAt: claimedAt,
+        },
+      },
     );
     if (!claimed.modifiedCount) continue;
 
@@ -158,8 +177,17 @@ const runActivityReminders = async () => forEachActiveWorkspace(async () => {
       sent += 1;
     } catch (error) {
       await Activity.updateOne(
-        { _id: activity._id, reminderSent: true },
-        { $set: { reminderSent: false } },
+        {
+          _id: activity._id,
+          reminderSent: true,
+          reminderClaimedAt: claimedAt,
+        },
+        {
+          $set: {
+            reminderSent: false,
+            reminderClaimedAt: null,
+          },
+        },
       );
       throw error;
     }

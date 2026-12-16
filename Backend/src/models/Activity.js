@@ -259,6 +259,11 @@ const activitySchema = new mongoose.Schema(
       default: false,
     },
 
+    reminderClaimedAt: {
+      type: Date,
+      default: null,
+    },
+
     // Recurrence
     isRecurring: {
       type: Boolean,
